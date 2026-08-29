@@ -1,14 +1,63 @@
 import type { ToolContextWithMetadata, OpencodeClient } from "./types"
 import type { SessionMessage } from "./executor-types"
 import { getDefaultSyncPollTimeoutMs, getTimingConfig } from "./timing"
-import { getTerminalSessionError, isSessionComplete } from "./sync-session-turns"
+import { getTerminalSessionError, isEmptyTerminalAssistantTurn, isSessionComplete } from "./sync-session-turns"
 import { log } from "../../shared/logger"
 import { normalizeSDKResponse } from "../../shared"
+import { promptWithModelSuggestionRetry } from "../../shared/model-suggestion-retry"
+import { createInternalAgentTextPart } from "../../shared/internal-initiator-marker"
 
 export { isSessionComplete } from "./sync-session-turns"
 
 const ACTIVE_SESSION_STATUSES = new Set(["busy", "retry", "running"])
 const CHILD_WAKE_GRACE_MS = 5_000
+
+// Exactly one automatic retry. A second consecutive empty terminal response is
+// treated as exhausted rather than retried again, to avoid masking a sticky
+// serving-layer condition behind an unbounded retry loop.
+const MAX_EMPTY_RESPONSE_RETRIES = 1
+const EMPTY_RESPONSE_NUDGE_TEXT =
+  "Your previous turn ended with no text and no tool call, so no progress could be verified. " +
+  "If the task is not yet complete, continue now by invoking the necessary tools. " +
+  "If all required work is already done, provide your final report as plain text."
+
+export type EmptyResponseRetryDeps = {
+  sendEmptyResponseRetry: (
+    client: OpencodeClient,
+    sessionID: string,
+    lastAssistant: SessionMessage | undefined
+  ) => Promise<void>
+}
+
+async function defaultSendEmptyResponseRetry(
+  client: OpencodeClient,
+  sessionID: string,
+  lastAssistant: SessionMessage | undefined
+): Promise<void> {
+  const info = lastAssistant?.info
+  const resumeAgent = info?.agent
+  const resumeModel =
+    info?.model ?? (info?.providerID && info?.modelID ? { providerID: info.providerID, modelID: info.modelID } : undefined)
+  const resumeVariant = info?.variant
+
+  await promptWithModelSuggestionRetry(
+    client,
+    {
+      path: { id: sessionID },
+      body: {
+        ...(resumeAgent !== undefined ? { agent: resumeAgent } : {}),
+        ...(resumeModel !== undefined ? { model: resumeModel } : {}),
+        ...(resumeVariant !== undefined ? { variant: resumeVariant } : {}),
+        parts: [createInternalAgentTextPart(EMPTY_RESPONSE_NUDGE_TEXT)],
+      },
+    },
+    { queueBehavior: "defer", checkToolState: false }
+  )
+}
+
+const emptyResponseRetryDeps: EmptyResponseRetryDeps = {
+  sendEmptyResponseRetry: defaultSendEmptyResponseRetry,
+}
 
 function wait(milliseconds: number): Promise<void> {
   const sharedBuffer = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
@@ -55,7 +104,8 @@ export async function pollSyncSession(
     hasPendingParentWake?: (sessionID: string) => boolean
     childWakeGraceMs?: number
   },
-  timeoutMs?: number
+  timeoutMs?: number,
+  deps: EmptyResponseRetryDeps = emptyResponseRetryDeps
 ): Promise<string | null> {
   const syncTiming = getTimingConfig()
   const maxPollTimeMs = Math.max(timeoutMs ?? getDefaultSyncPollTimeoutMs(), 50)
@@ -65,6 +115,7 @@ export async function pollSyncSession(
   let pollCount = 0
   let timedOut = false
   let assistantTurnCount = 0
+  let emptyResponseRetryCount = 0
   let lastSeenAssistantId: string | undefined
   const childSettleMs = input.childWakeGraceMs ?? CHILD_WAKE_GRACE_MS
   let childWaitAssistantId: string | undefined
@@ -197,8 +248,43 @@ export async function pollSyncSession(
       break
     }
 
-    // Count new assistant turns to circuit-break infinite loops
     const lastAssistant = [...messages].reverse().find((m) => m.info?.role === "assistant")
+
+    if (isEmptyTerminalAssistantTurn(messages)) {
+      if (isAwaitingChildContinuation(lastAssistant?.info?.id)) {
+        continue
+      }
+      if (emptyResponseRetryCount >= MAX_EMPTY_RESPONSE_RETRIES) {
+        log("[task] Empty terminal response retry budget exhausted", {
+          sessionID: input.sessionID,
+          retries: emptyResponseRetryCount,
+        })
+        abortSyncSession(client, input.sessionID, "empty_response_exhausted")
+        if (input.toastManager && input.taskId) input.toastManager.removeTask(input.taskId)
+        return `Delegated model returned consecutive empty terminal responses; task completion could not be verified.\n\nSession ID: ${input.sessionID}`
+      }
+
+      emptyResponseRetryCount++
+      log("[task] Empty terminal assistant response detected, sending bounded continuation retry", {
+        sessionID: input.sessionID,
+        retry: emptyResponseRetryCount,
+        maxRetries: MAX_EMPTY_RESPONSE_RETRIES,
+      })
+
+      try {
+        await deps.sendEmptyResponseRetry(client, input.sessionID, lastAssistant)
+      } catch (error) {
+        const errorMessage = error instanceof Error ? error.message : String(error)
+        log("[task] Failed to send empty-response retry", { sessionID: input.sessionID, error: errorMessage })
+        return `Delegated model returned an empty terminal response and the automatic retry could not be sent: ${errorMessage}\n\nSession ID: ${input.sessionID}`
+      }
+
+      log("[task] Empty-response retry sent", { sessionID: input.sessionID, retry: emptyResponseRetryCount })
+      inactiveStart = Date.now()
+      continue
+    }
+
+    // Count new assistant turns to circuit-break infinite loops
     if (lastAssistant?.info?.id && lastAssistant.info.id !== lastSeenAssistantId) {
       lastSeenAssistantId = lastAssistant.info.id
       assistantTurnCount++

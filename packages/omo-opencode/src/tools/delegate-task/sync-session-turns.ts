@@ -39,12 +39,48 @@ function getLastSessionTurns(messages: readonly SessionMessage[]): LastSessionTu
   return { lastAssistant, lastRelevantUser }
 }
 
+// A terminal-finish assistant message only represents legitimate progress if it
+// contains non-whitespace text/reasoning, or a tool-shaped part. (The caller
+// already returns early for any message containing a tool-shaped part — see the
+// PENDING_TOOL_PART_TYPES check below — so in practice this second branch is a
+// defensive backstop, not the primary path: it only matters if that earlier gate
+// is ever narrowed to genuinely-pending tool calls only.) Without this function,
+// a genuinely empty model response (e.g. finish: "stop" with zero parts —
+// observed as an intermittent local-heavy/qwen-72b inference artifact) is
+// indistinguishable from a deliberate final answer.
+function hasSubstantiveAssistantContent(message: SessionMessage): boolean {
+  const parts = message.parts ?? []
+  return parts.some((part) => {
+    if (part.type === "text" || part.type === "reasoning") {
+      return (part.text ?? "").trim().length > 0
+    }
+    return part.type !== undefined && PENDING_TOOL_PART_TYPES.has(part.type)
+  })
+}
+
 export function isSessionComplete(messages: readonly SessionMessage[]): boolean {
   const { lastAssistant, lastRelevantUser } = getLastSessionTurns(messages)
 
   if (!lastAssistant?.info?.finish) return false
   if (NON_TERMINAL_FINISH_REASONS.has(lastAssistant.info.finish)) return false
   if (lastAssistant.parts?.some((part) => part.type && PENDING_TOOL_PART_TYPES.has(part.type))) return false
+  if (!hasSubstantiveAssistantContent(lastAssistant)) return false
+  if (!lastRelevantUser?.info?.id || !lastAssistant?.info?.id) return false
+  return lastRelevantUser.info.id < lastAssistant.info.id
+}
+
+// Mirrors isSessionComplete but detects the complementary degenerate case: a
+// terminal finish reason with no pending tool call AND no substantive content
+// at all. This is NOT a legitimate completion and must not be reported as one;
+// sync-session-poller.ts routes this to a single bounded automatic retry
+// instead of treating the delegated task as finished.
+export function isEmptyTerminalAssistantTurn(messages: readonly SessionMessage[]): boolean {
+  const { lastAssistant, lastRelevantUser } = getLastSessionTurns(messages)
+
+  if (!lastAssistant?.info?.finish) return false
+  if (NON_TERMINAL_FINISH_REASONS.has(lastAssistant.info.finish)) return false
+  if (lastAssistant.parts?.some((part) => part.type && PENDING_TOOL_PART_TYPES.has(part.type))) return false
+  if (hasSubstantiveAssistantContent(lastAssistant)) return false
   if (!lastRelevantUser?.info?.id || !lastAssistant?.info?.id) return false
   return lastRelevantUser.info.id < lastAssistant.info.id
 }
